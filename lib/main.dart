@@ -1,121 +1,271 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+const String kApiBaseUrl = String.fromEnvironment(
+  'API_BASE_URL',
+  defaultValue: 'https://dummyjson.com',
+);
 
 void main() {
-  runApp(const MyApp());
+  runApp(const ProviderScope(child: ToyBoxApp()));
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class ToyBoxApp extends StatelessWidget {
+  const ToyBoxApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
-      theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
-      ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      title: 'Magic Toy Box CRUD',
+      theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
+      home: const ToyBoxScreen(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
+// --- Model ---
+class ToyItem {
+  final String id;
   final String title;
+  final bool completed;
 
-  @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  ToyItem({required this.id, required this.title, this.completed = false});
+
+  factory ToyItem.fromJson(Map<String, dynamic> json) => ToyItem(
+        id: json['id'].toString(),
+        title: (json['todo'] ?? json['title'] ?? '') as String,
+        completed: (json['completed'] ?? false) as bool,
+      );
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+// --- Dio + API Providers ---
+final dioProvider = Provider<Dio>((ref) {
+  return Dio(
+    BaseOptions(
+      baseUrl: kApiBaseUrl,
+      connectTimeout: const Duration(seconds: 10),
+      receiveTimeout: const Duration(seconds: 10),
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    ),
+  );
+});
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+final toyApiProvider = Provider<ToyApi>((ref) {
+  return ToyApi(ref.watch(dioProvider));
+});
+
+class ToyApi {
+  final Dio _dio;
+  ToyApi(this._dio);
+
+  Future<List<ToyItem>> readAll({int limit = 15}) async {
+    final res = await _dio.get('/todos', queryParameters: {'limit': limit});
+    final data = res.data;
+    final list = (data is Map ? data['todos'] : data) as List<dynamic>;
+    return list
+        .take(limit)
+        .map((e) => ToyItem.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<ToyItem> create(String title) async {
+    final res = await _dio.post(
+      '/todos/add',
+      data: {'todo': title, 'completed': false, 'userId': 1},
+    );
+    return ToyItem.fromJson(res.data as Map<String, dynamic>);
+  }
+
+  Future<void> update(String id, String title, bool completed) async {
+    await _dio.put(
+      '/todos/$id',
+      data: {'todo': title, 'completed': completed},
+    );
+  }
+
+  Future<void> delete(String id) async {
+    await _dio.delete('/todos/$id');
+  }
+}
+
+// --- Riverpod State (AsyncNotifier) ---
+final toysProvider = AsyncNotifierProvider<ToysNotifier, List<ToyItem>>(
+  ToysNotifier.new,
+);
+
+class ToysNotifier extends AsyncNotifier<List<ToyItem>> {
+  ToyApi get _api => ref.read(toyApiProvider);
+
+  @override
+  Future<List<ToyItem>> build() async {
+    return _api.readAll();
+  }
+
+  Future<void> refreshToys({int limit = 15}) async {
+    state = const AsyncLoading();
+    state = await AsyncValue.guard(() => _api.readAll(limit: limit));
+  }
+
+  Future<void> addToy(String title) async {
+    final current = state.asData?.value ?? <ToyItem>[];
+    state = const AsyncLoading();
+    state = await AsyncValue.guard(() async {
+      final created = await _api.create(title);
+      // DummyJSON simulates POST, so prepend locally to see it in the list.
+      final localItem = ToyItem(
+        id: 'local_${DateTime.now().millisecondsSinceEpoch}',
+        title: created.title.isEmpty ? title : created.title,
+      );
+      return [localItem, ...current];
     });
+  }
+
+  Future<void> renameToy(ToyItem item, String newTitle) async {
+    final current = state.asData?.value ?? <ToyItem>[];
+    state = const AsyncLoading();
+    state = await AsyncValue.guard(() async {
+      if (!item.id.startsWith('local_')) {
+        await _api.update(item.id, newTitle, item.completed);
+      }
+      return current
+          .map((e) => e.id == item.id
+              ? ToyItem(id: e.id, title: newTitle, completed: e.completed)
+              : e)
+          .toList();
+    });
+  }
+
+  Future<void> removeToy(ToyItem item) async {
+    final current = state.asData?.value ?? <ToyItem>[];
+    state = const AsyncLoading();
+    state = await AsyncValue.guard(() async {
+      if (!item.id.startsWith('local_')) {
+        await _api.delete(item.id);
+      }
+      return current.where((e) => e.id != item.id).toList();
+    });
+  }
+}
+
+// --- UI Screen ---
+class ToyBoxScreen extends ConsumerStatefulWidget {
+  const ToyBoxScreen({super.key});
+
+  @override
+  ConsumerState<ToyBoxScreen> createState() => _ToyBoxScreenState();
+}
+
+class _ToyBoxScreenState extends ConsumerState<ToyBoxScreen> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _showRenameDialog(ToyItem item) async {
+    final editController = TextEditingController(text: item.title);
+    final newTitle = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Rename item'),
+        content: TextField(controller: editController, autofocus: true),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, editController.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    editController.dispose();
+    if (newTitle != null && newTitle.isNotEmpty) {
+      await ref.read(toysProvider.notifier).renameToy(item, newTitle);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final toysAsync = ref.watch(toysProvider);
+
     return Scaffold(
       appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
+        title: const Text('Magic Toy Box'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: () => ref.read(toysProvider.notifier).refreshToys(),
+          ),
+        ],
       ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
-          children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _controller,
+                    decoration: const InputDecoration(
+                      hintText: 'Add a new item...',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () async {
+                    final text = _controller.text.trim();
+                    if (text.isEmpty) return;
+                    _controller.clear();
+                    await ref.read(toysProvider.notifier).addToy(text);
+                  },
+                  child: const Text('Add'),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+          ),
+          Expanded(
+            child: toysAsync.when(
+              loading: () => const Center(child: CircularProgressIndicator()),
+              error: (err, _) => Center(child: Text('Error: $err')),
+              data: (items) => ListView.builder(
+                itemCount: items.length,
+                itemBuilder: (context, index) {
+                  final item = items[index];
+                  return ListTile(
+                    title: Text(item.title),
+                    subtitle: Text('ID: ${item.id}'),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          icon: const Icon(Icons.edit),
+                          onPressed: () => _showRenameDialog(item),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.delete),
+                          onPressed: () =>
+                              ref.read(toysProvider.notifier).removeToy(item),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
